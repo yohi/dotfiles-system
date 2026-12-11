@@ -4,6 +4,9 @@ system-setup:
 	@$(MAKE) setup-docker-config || echo "⚠️  Docker設定に失敗しましたが、処理を続行します"
 	@$(MAKE) setup-docker-service || echo "⚠️  Dockerサービスの有効化・起動に失敗しましたが、処理を続行します"
 	@$(MAKE) setup-zram-auto || echo "⚠️  zramセットアップのチェックに失敗しましたが、処理を続行します"
+	@sudo _scripts/memory-tuning.sh apply || echo "⚠️  ハードウェア適応型メモリ設定に失敗しましたが、処理を続行します"
+	@echo "🧠 メモリ設定の状態:"
+	@_scripts/memory-tuning.sh status || echo "⚠️  メモリ設定の状態確認に失敗しましたが、処理を続行します"
 	@if [ -z "$(FORCE)" ] && $(call check_marker,setup-system,N/A) 2>/dev/null; then \
 		echo "$(call IDEMPOTENCY_SKIP_MSG,setup-system)"; \
 	else \
@@ -175,23 +178,6 @@ system-setup:
 	@sudo chmod +x /usr/bin/fusermount || true
 	@sudo chmod u+s /usr/bin/fusermount || true
 
-	# メモリ最適化設定
-	@echo "🧠 メモリ最適化設定を適用中..."
-	@CURRENT_SWAPPINESS=$$(cat /proc/sys/vm/swappiness  || echo 60); \
-	if [ $$CURRENT_SWAPPINESS -ne 10 ]; then \
-	echo "📊 現在のスワップ積極度: $$CURRENT_SWAPPINESS"; \
-	echo "⚙️  推奨値（vm.swappiness=10）を設定中..."; \
-	if ! grep -q "vm.swappiness=10" /etc/sysctl.conf ; then \
-	echo 'vm.swappiness=10' | sudo tee -a /etc/sysctl.conf >/dev/null; \
-	fi; \
-	sudo sysctl vm.swappiness=10 || echo "⚠️  vm.swappiness の設定適用に失敗しましたが、処理を続行します"; \
-	NEW_SWAPPINESS=$$(cat /proc/sys/vm/swappiness  || echo "unknown"); \
-	echo "✅ スワップ積極度を最適化しました: $$CURRENT_SWAPPINESS → $$NEW_SWAPPINESS"; \
-	echo "💡 この設定により、メモリ使用量が90%を超えるまでスワップを使用しません"; \
-	else \
-	echo "✅ スワップ積極度は既に最適化されています ($$CURRENT_SWAPPINESS)"; \
-	fi
-
 	@$(call create_marker,setup-system,N/A)
 	@echo "✅ システムレベルの基本設定が完了しました。"
 	@echo "🌏 タイムゾーン: $$(timedatectl show --property=Timezone --value  || echo '取得に失敗')"
@@ -202,12 +188,10 @@ system-setup:
 	else \
 		echo "🇯🇵 日本語入力: mozc（IBus）のインストールはスキップまたは失敗しました"; \
 	fi
-	@echo "🧠 メモリ最適化: vm.swappiness=$$(cat /proc/sys/vm/swappiness  || echo 'unknown') に設定されました"
 	@echo ""
 	@echo "⚠️  重要：設定を反映するため、システムの再起動を推奨します。"
 	@echo "🔄 再起動後は Super+Space または Alt+\` で日本語⇔英語切り替えが可能です"
 	@echo "⚙️  mozc設定は「設定」→「地域と言語」→「入力ソース」から変更できます"
-	@echo "💾 メモリ最適化設定は恒久的に適用されています"
 	@echo ""
 	@echo "ℹ️  一部のリポジトリでエラーが発生した場合は、以下のコマンドで修正できます："
 	@echo "    make clean-repos"
