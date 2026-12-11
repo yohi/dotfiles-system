@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${MEMORY_TUNING_ROOT:-}"
 SYSCTL_DIR="${ROOT}/etc/sysctl.d"
+SYSCTL_CONF="${ROOT}/etc/sysctl.conf"
 MEMINFO="${ROOT}/proc/meminfo"
 SWAPS="${ROOT}/proc/swaps"
 CONFIG="$SYSCTL_DIR/90-dotfiles-memory-tuning.conf"
@@ -16,6 +17,27 @@ DRY_RUN=0
 
 usage() {
     printf 'Usage: %s [apply|status|restore] [--dry-run]\n' "${0##*/}"
+}
+
+has_unmanaged_swappiness_setting() {
+    local config_file
+
+    for config_file in \
+        "$SYSCTL_CONF" \
+        "${ROOT}"/etc/sysctl.d/*.conf \
+        "${ROOT}"/run/sysctl.d/*.conf \
+        "${ROOT}"/usr/local/lib/sysctl.d/*.conf \
+        "${ROOT}"/usr/lib/sysctl.d/*.conf \
+        "${ROOT}"/lib/sysctl.d/*.conf; do
+        [[ -f "$config_file" ]] || continue
+        [[ "$config_file" == "$CONFIG" ]] && continue
+        if grep -Eq '^[[:space:]]*vm\.swappiness[[:space:]]*=' "$config_file"; then
+            printf 'Refusing to apply vm.swappiness; unmanaged sysctl setting found in %s\n' "$config_file" >&2
+            return 0
+        fi
+    done
+
+    return 1
 }
 
 for arg in "$@"; do
@@ -144,14 +166,6 @@ case "$MODE" in
             printf 'Refusing to remove configuration without ownership marker: %s\n' "$CONFIG" >&2
             exit 1
         fi
-        if (( DRY_RUN )); then
-            printf 'Dry-run: would restore the previous vm.swappiness value and remove %s\n' "$CONFIG"
-            exit 0
-        fi
-        if (( EUID != 0 )) && [[ "${MEMORY_TUNING_TEST_MODE:-0}" != 1 ]]; then
-            printf 'Run restore with root privileges\n' >&2
-            exit 1
-        fi
         if [[ ! -r "$ORIGINAL_VALUE" ]]; then
             printf 'Missing original value record: %s\n' "$ORIGINAL_VALUE" >&2
             exit 1
@@ -164,6 +178,14 @@ case "$MODE" in
         original="$(< "$ORIGINAL_VALUE")"
         if [[ ! "$original" =~ ^[0-9]+$ ]]; then
             printf 'Invalid original value record: %s\n' "$ORIGINAL_VALUE" >&2
+            exit 1
+        fi
+        if (( DRY_RUN )); then
+            printf 'Dry-run: would restore the previous vm.swappiness value and remove %s\n' "$CONFIG"
+            exit 0
+        fi
+        if (( EUID != 0 )) && [[ "${MEMORY_TUNING_TEST_MODE:-0}" != 1 ]]; then
+            printf 'Run restore with root privileges\n' >&2
             exit 1
         fi
         "$SYSCTL_BIN" -w "vm.swappiness=$original" >/dev/null
@@ -181,6 +203,9 @@ case "$MODE" in
         fi
         if (( EUID != 0 )) && [[ "${MEMORY_TUNING_TEST_MODE:-0}" != 1 ]]; then
             printf 'Run apply with root privileges (or use --dry-run)\n' >&2
+            exit 1
+        fi
+        if has_unmanaged_swappiness_setting; then
             exit 1
         fi
         mkdir -p "$SYSCTL_DIR"
@@ -202,45 +227,146 @@ case "$MODE" in
             printf 'Invalid current vm.swappiness value: %s\n' "$pre_apply_value" >&2
             exit 1
         fi
-        mkdir -p "$STATE_DIR"
-        if [[ ! -e "$ORIGINAL_VALUE" ]]; then
-            printf '%s\n' "$pre_apply_value" > "$ORIGINAL_VALUE"
-        else
+        state_dir_was_absent=0
+        [[ -d "$STATE_DIR" ]] || state_dir_was_absent=1
+        if ! mkdir -p "$SYSCTL_DIR" "$STATE_DIR"; then
+            printf 'Cannot create memory tuning state directories\n' >&2
+            (( ! state_dir_was_absent )) || rmdir "$STATE_DIR" 2>/dev/null || true
+            exit 1
+        fi
+        backup_dir="$(mktemp -d "$STATE_DIR/.apply-rollback.XXXXXX")" || {
+            printf 'Cannot create memory tuning rollback snapshot\n' >&2
+            (( ! state_dir_was_absent )) || rmdir "$STATE_DIR" 2>/dev/null || true
+            exit 1
+        }
+        temporary=""
+        original_temporary=""
+        checksum_temporary=""
+        config_existed=0
+        original_existed=0
+        checksum_existed=0
+        runtime_may_have_changed=0
+        preserve_recovery=0
+        cleanup_apply() {
+            [[ -z "$temporary" ]] || rm -f -- "$temporary" || true
+            [[ -z "$original_temporary" ]] || rm -f -- "$original_temporary" || true
+            [[ -z "$checksum_temporary" ]] || rm -f -- "$checksum_temporary" || true
+            if (( ! preserve_recovery )); then
+                rm -f -- "$backup_dir/config" "$backup_dir/original-swappiness" "$backup_dir/config.sha256" 2>/dev/null || true
+                rmdir "$backup_dir" 2>/dev/null || true
+                if (( state_dir_was_absent )); then
+                    rmdir "$STATE_DIR" 2>/dev/null || true
+                fi
+            fi
+        }
+        rollback_apply() {
+            local rollback_failed=0
+
+            if (( runtime_may_have_changed )) &&
+                ! "$SYSCTL_BIN" -w "vm.swappiness=$pre_apply_value" >/dev/null; then
+                printf 'Rollback of vm.swappiness=%s failed\n' "$pre_apply_value" >&2
+                rollback_failed=1
+            fi
+            if (( ! rollback_failed )); then
+                if (( config_existed )); then
+                    install -m 0644 "$backup_dir/config" "$CONFIG" || rollback_failed=1
+                else
+                    rm -f -- "$CONFIG" || rollback_failed=1
+                fi
+                if (( original_existed )); then
+                    install -m 0644 "$backup_dir/original-swappiness" "$ORIGINAL_VALUE" || rollback_failed=1
+                else
+                    rm -f -- "$ORIGINAL_VALUE" || rollback_failed=1
+                fi
+                if (( checksum_existed )); then
+                    install -m 0644 "$backup_dir/config.sha256" "$CONFIG_CHECKSUM" || rollback_failed=1
+                else
+                    rm -f -- "$CONFIG_CHECKSUM" || rollback_failed=1
+                fi
+            fi
+            if (( rollback_failed )); then
+                preserve_recovery=1
+                printf 'Apply rollback incomplete; recovery evidence retained in %s\n' "$backup_dir" >&2
+                return 1
+            fi
+            return 0
+        }
+        trap cleanup_apply EXIT
+
+        if [[ -e "$ORIGINAL_VALUE" ]]; then
             original="$(< "$ORIGINAL_VALUE")"
             if [[ ! "$original" =~ ^[0-9]+$ ]]; then
                 printf 'Invalid recorded vm.swappiness value: %s\n' "$ORIGINAL_VALUE" >&2
                 exit 1
             fi
+            original_existed=1
         fi
-        previous_config=""
-        previous_checksum=""
         if [[ -e "$CONFIG" ]]; then
-            previous_config="$(mktemp "$SYSCTL_DIR/.90-dotfiles-memory-tuning.previous.XXXXXX")"
-            cp -- "$CONFIG" "$previous_config"
-            previous_checksum="$(< "$CONFIG_CHECKSUM")"
+            cp -p -- "$CONFIG" "$backup_dir/config" || {
+                printf 'Cannot snapshot managed memory tuning configuration\n' >&2
+                exit 1
+            }
+            config_existed=1
         fi
-        temporary="$(mktemp "$SYSCTL_DIR/.90-dotfiles-memory-tuning.XXXXXX")"
-        trap 'rm -f -- "${temporary:-}" "${previous_config:-}"' EXIT
+        if (( original_existed )); then
+            cp -p -- "$ORIGINAL_VALUE" "$backup_dir/original-swappiness" || {
+                printf 'Cannot snapshot original vm.swappiness value\n' >&2
+                exit 1
+            }
+        fi
+        if [[ -e "$CONFIG_CHECKSUM" ]]; then
+            cp -p -- "$CONFIG_CHECKSUM" "$backup_dir/config.sha256" || {
+                printf 'Cannot snapshot managed configuration checksum\n' >&2
+                exit 1
+            }
+            checksum_existed=1
+        fi
+
+        temporary="$(mktemp "$SYSCTL_DIR/.90-dotfiles-memory-tuning.XXXXXX")" || {
+            printf 'Cannot create temporary managed configuration\n' >&2
+            exit 1
+        }
+        original_temporary="$(mktemp "$STATE_DIR/.original-swappiness.XXXXXX")" || {
+            printf 'Cannot create temporary original value record\n' >&2
+            exit 1
+        }
+        checksum_temporary="$(mktemp "$STATE_DIR/.config.sha256.XXXXXX")" || {
+            printf 'Cannot create temporary configuration checksum\n' >&2
+            exit 1
+        }
         {
             printf '%s\n' "$MARKER"
             printf '# Profile: %s; RAM: %s GiB; CPU threads: %s; swap: %s; zram: %s\n' "$profile" "$mem_gib" "$cpu_threads" "$swap_state" "$zram_state"
             printf 'vm.swappiness = %s\n' "$swappiness"
         } > "$temporary"
-        install -m 0644 "$temporary" "$CONFIG"
-        sha256sum "$CONFIG" | awk '{print $1}' > "$CONFIG_CHECKSUM"
-        rollback_apply() {
-            if ! "$SYSCTL_BIN" -w "vm.swappiness=$pre_apply_value" >/dev/null; then
-                printf 'Rollback of vm.swappiness=%s failed; managed config retained for retry\n' "$pre_apply_value" >&2
-                return 1
-            fi
-            if [[ -n "$previous_config" ]]; then
-                install -m 0644 "$previous_config" "$CONFIG"
-                printf '%s\n' "$previous_checksum" > "$CONFIG_CHECKSUM"
-            else
-                rm -f -- "$CONFIG" "$ORIGINAL_VALUE" "$CONFIG_CHECKSUM"
-                rmdir "$STATE_DIR" 2>/dev/null || true
-            fi
+        printf '%s\n' "${original:-$pre_apply_value}" > "$original_temporary" || {
+            printf 'Cannot stage original vm.swappiness value\n' >&2
+            exit 1
         }
+        sha256sum "$temporary" | awk '{print $1}' > "$checksum_temporary" || {
+            printf 'Cannot stage managed configuration checksum\n' >&2
+            exit 1
+        }
+
+        if (( ! original_existed )); then
+            if ! install -m 0644 "$original_temporary" "$ORIGINAL_VALUE"; then
+                printf 'Failed to persist original vm.swappiness value\n' >&2
+                rollback_apply || true
+                exit 1
+            fi
+        fi
+        if ! install -m 0644 "$temporary" "$CONFIG"; then
+            printf 'Failed to persist managed memory tuning configuration\n' >&2
+            rollback_apply || true
+            exit 1
+        fi
+        if ! install -m 0644 "$checksum_temporary" "$CONFIG_CHECKSUM"; then
+            printf 'Failed to persist managed configuration checksum\n' >&2
+            rollback_apply || true
+            exit 1
+        fi
+
+        runtime_may_have_changed=1
         if ! "$SYSCTL_BIN" -w "vm.swappiness=$swappiness"; then
             rollback_apply || true
             printf 'Failed to apply vm.swappiness=%s\n' "$swappiness" >&2
