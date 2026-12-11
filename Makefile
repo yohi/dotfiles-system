@@ -46,18 +46,21 @@ include _mk/clipboard.mk
 include _mk/memory.mk
 include _mk/logid.mk
 
-.PHONY: all clean test test-docker-setup test-memory-tuning install setup install-system setup-system init setup-docker-cli-plugins setup-docker-config setup-docker-service
+.PHONY: all clean test test-docker-setup test-memory-tuning test-memory-tuning-integration install setup install-system setup-system init setup-docker-cli-plugins setup-docker-config setup-docker-service
 
 all: install setup ## インストールとセットアップを全て実行します
 clean: ## 一時ファイルやビルド成果物を削除します
 	@$(MAKE) logid-clean
-test: test-docker-setup test-memory-tuning ## 設定のテストを実行します
+test: test-docker-setup test-memory-tuning test-memory-tuning-integration ## 設定のテストを実行します
 
 test-docker-setup: ## Dockerセットアップの回帰テストを実行します
 	@bash _tests/docker-setup-test.sh
 
 test-memory-tuning: ## ハードウェア適応型メモリ設定のテストを実行します
 	@bash _tests/memory-tuning-test.sh
+
+test-memory-tuning-integration: ## メモリ設定の自動セットアップ統合テストを実行します
+	@bash _tests/memory-tuning-integration-test.sh
 
 init: install-system ## 初期セットアップ (install-system のエイリアス)
 
