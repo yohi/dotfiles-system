@@ -67,7 +67,11 @@ JSONはschema version 1の単一文書です。`coverage`が`PARTIAL`の場合�
 
 このMVPはLinux x86_64 LP64での読み取り専用`Q_GETQUOTA`によるtmpfs User quota観測を対象とします。Group quotaは有効化されていない根拠がある場合だけ`NOT_APPLICABLE`です。Project quotaは対象kernelのtmpfs実装で非対応と確認できる場合だけ`NOT_APPLICABLE`になります。有効なGroup quotaや適用可能性を確認できないquotaはHOLDになります。
 
-過去の調査例では、`/tmp`のUID 1000 User quotaは約9.3 GiB使用、soft/hardとも約24.3 GiBで、inode上限は0（valid bitあり）でした。これは当時の例であり、現在値や別Hostの値として使わないでください。ext4のquotaはこのMVPで照会しません。現在の実効設定からquota無効を証明できなければUNKNOWNとして扱います。
+過去の調査例では、`/tmp`のUID 1000 User quotaは約9.3 GiB使用、soft/hardとも約24.3 GiBで、inode上限は0（valid bitあり）でした。これは当時の例であり、現在値や別Hostの値として使わないでください。
+
+ext4 quotaの完全観測はMVP対象外です。mount options、super options、`/proc/fs/ext4/<device>/options`の`noquota`単独では、実効quota非適用を保証できません。そのためext4の実効quota状態を確認できない場合、User・Group・Project quotaは`UNKNOWN`となり、Preflightは`HOLD_UNKNOWN`（終了値23）を返します。
+
+quotaがUNKNOWNでも、`status` / `doctor`によるfilesystem容量・inodeの診断は引き続き利用できます。ただし診断結果はTask実行許可ではありません。HOLDを回避するために安全条件を無効化しないでください。ext4 quota対応の拡張は、別途Human Ownerの判断事項です。
 
 観測できるのは指定されたPathだけです。Taskの書込み先全てを利用者が指定してください。診断とTaskのUIDおよびmount namespaceが異なる場合、setuid、コンテナ、別ユーザーの書込み主体にこの判定を流用しないでください。
 

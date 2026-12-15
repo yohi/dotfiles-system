@@ -188,38 +188,74 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(result["group"]["state"], "UNKNOWN")
         self.assertEqual(result["project"]["state"], "NOT_APPLICABLE")
 
-    def test_ext4_noquota_requires_explicit_kernel_option_evidence(self):
-        mount = {"major_minor": "252:0"}
-        with (
-            mock.patch.object(
-                tempctl.os.path,
-                "realpath",
-                return_value="/sys/devices/virtual/block/dm-0",
-            ),
-            mock.patch(
-                "builtins.open",
-                mock.mock_open(read_data="rw\nnoquota\nrelatime\n"),
-            ) as open_file,
-        ):
-            confirmed = tempctl._ext4_noquota_confirmed(mount)
-        self.assertTrue(confirmed)
-        open_file.assert_called_once_with(
-            "/proc/fs/ext4/dm-0/options",
-            encoding="utf-8",
+    def test_ext4_noquota_evidence_does_not_skip_required_quota(self):
+        vfs = os.statvfs_result((4096, 4096, 100, 5, 5, 100, 20, 15, 4096, 255))
+        cases = (
+            ("mount", {"rw", "noquota"}, {"rw"}),
+            ("super", {"rw"}, {"rw", "noquota"}),
+            ("procfs", {"rw"}, {"rw"}),
+            ("absent", {"rw"}, {"rw"}),
         )
 
-        with (
-            mock.patch.object(
-                tempctl.os.path,
-                "realpath",
-                return_value="/sys/devices/virtual/block/dm-0",
-            ),
-            mock.patch(
-                "builtins.open",
-                mock.mock_open(read_data="rw\nrelatime\n"),
-            ),
-        ):
-            self.assertFalse(tempctl._ext4_noquota_confirmed(mount))
+        for source, mount_options, super_options in cases:
+            with self.subTest(source=source):
+                mount = {
+                    "mount_id": "77",
+                    "mount_point": "/workspace",
+                    "mount_options": mount_options,
+                    "super_options": super_options,
+                    "fs_type": "ext4",
+                    "source": "/dev/mapper/root",
+                    "major_minor": "252:0",
+                }
+                with (
+                    mock.patch.object(tempctl.os, "open", return_value=19),
+                    mock.patch.object(
+                        tempctl.os,
+                        "readlink",
+                        side_effect=["/workspace", "mnt:[4026531832]"],
+                    ),
+                    mock.patch.object(tempctl, "_fd_mount_id", return_value="77"),
+                    mock.patch.object(
+                        tempctl, "_read_mountinfo", return_value={"77": mount}
+                    ),
+                    mock.patch.object(
+                        tempctl.os.path,
+                        "realpath",
+                        side_effect=lambda path: (
+                            "/sys/devices/virtual/block/dm-0"
+                            if path == "/sys/dev/block/252:0"
+                            else "/workspace"
+                        ),
+                    ),
+                    mock.patch.object(tempctl.os, "fstatvfs", return_value=vfs),
+                    mock.patch(
+                        "builtins.open",
+                        mock.mock_open(read_data="rw\nnoquota\nrelatime\n"),
+                    ) as procfs_options,
+                    mock.patch.object(tempctl.os, "close"),
+                ):
+                    observation = tempctl.observe("/workspace")
+
+                procfs_options.assert_not_called()
+                self.assertEqual(observation["filesystem"]["state"], "AVAILABLE")
+                self.assertEqual(observation["filesystem"]["available_bytes"], 5 * 4096)
+                self.assertEqual(
+                    observation["filesystem"]["available_inodes"], 15
+                )
+                self.assertEqual(
+                    {quota["state"] for quota in observation["quota"].values()},
+                    {"UNKNOWN"},
+                )
+                self.assertEqual(
+                    tempctl._observation_health(observation)["state"], "CRITICAL"
+                )
+                result = tempctl.evaluate([observation], 1, 1, now=50)
+                self.assertEqual(result["decision"], "HOLD")
+                self.assertEqual(result["exit_code"], 23)
+                self.assertIn(
+                    "HOLD_UNKNOWN", [reason["code"] for reason in result["reasons"]]
+                )
 
     def test_disabled_tmpfs_group_and_project_quotas_have_evidence(self):
         result = tempctl.quota_applicability(
@@ -800,6 +836,20 @@ class IntegrationContractTests(unittest.TestCase):
             "EDQUOT",
             "ENOSPC",
             "自動再試行",
+        ):
+            self.assertIn(required, runbook)
+
+    def test_runbook_documents_ext4_quota_fail_closed_boundary(self):
+        runbook_path = REPOSITORY / "_docs" / "TEMPORARY_STORAGE_RUNBOOK.md"
+        runbook = runbook_path.read_text(encoding="utf-8")
+        for required in (
+            "ext4 quotaの完全観測はMVP対象外",
+            "`noquota`単独では、実効quota非適用を保証できません",
+            "ext4の実効quota状態を確認できない場合",
+            "`HOLD_UNKNOWN`",
+            "`status` / `doctor`",
+            "HOLDを回避するために安全条件を無効化しない",
+            "Human Owner",
         ):
             self.assertIn(required, runbook)
 

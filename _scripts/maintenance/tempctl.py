@@ -259,6 +259,11 @@ def quota_applicability(fs_type, mount_options, kernel_tmpfs_quota_supported):
             else _unknown_applicability("tmpfs quota support is unverified")
         )
         return {"group": group, "project": project}
+    if fs_type == "ext4":
+        unknown = _unknown_applicability(
+            "ext4 quota applicability is not fully observed"
+        )
+        return {"group": unknown.copy(), "project": unknown.copy()}
     if "noquota" in mount_options:
         not_applicable = {
             "state": "NOT_APPLICABLE",
@@ -273,22 +278,6 @@ def quota_applicability(fs_type, mount_options, kernel_tmpfs_quota_supported):
 
 def _tmpfs_project_quota_implementation_verified():
     return platform.release().split("-", 1)[0] == "7.0.0"
-
-
-def _ext4_noquota_confirmed(mount):
-    device_number = mount.get("major_minor", "")
-    if not re.fullmatch(r"[0-9]+:[0-9]+", device_number):
-        return False
-    device_path = os.path.realpath(f"/sys/dev/block/{device_number}")
-    device_name = os.path.basename(device_path)
-    try:
-        with open(
-            f"/proc/fs/ext4/{device_name}/options",
-            encoding="utf-8",
-        ) as options_file:
-            return any(line.strip() == "noquota" for line in options_file)
-    except OSError:
-        return False
 
 
 def _empty_quota_state(state, reason):
@@ -361,11 +350,14 @@ def observe(path):
             observation["errors"].append("filesystem metrics are incomplete")
 
         quota_mount_options = mount["mount_options"] | mount["super_options"]
-        if mount["fs_type"] == "ext4" and _ext4_noquota_confirmed(mount):
-            quota_mount_options = quota_mount_options | {"noquota"}
         if mount["fs_type"] == "tmpfs":
             observation["quota"]["user"] = query_user_quota(
                 fd, uid, mount["fs_type"]
+            )
+        elif mount["fs_type"] == "ext4":
+            observation["quota"]["user"] = _empty_quota_state(
+                "UNKNOWN",
+                "ext4 quota applicability is not fully observed",
             )
         elif "noquota" in quota_mount_options:
             observation["quota"]["user"] = _empty_quota_state(
