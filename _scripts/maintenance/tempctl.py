@@ -654,12 +654,12 @@ def evaluate(observations, required_bytes, required_inodes, now):
 
 
 def default_paths():
-    paths = ["/tmp", "/dev/shm", "/var/tmp"]
+    paths = ["/tmp", "/dev/shm", "/var/tmp"]  # nosec S5443: observe() opens directories read-only with O_PATH.
     home = os.environ.get("HOME", "")
     if home:
         paths.append(home)
     paths.append(os.getcwd())
-    tmpdir = os.environ.get("TMPDIR", "")
+    tmpdir = os.environ.get("TMPDIR", "")  # nosec S5443: TMPDIR is only observed; no files are created or written.
     if tmpdir:
         paths.append(tmpdir if os.path.isabs(tmpdir) else os.path.join(os.getcwd(), tmpdir))
     return list(dict.fromkeys(paths))
