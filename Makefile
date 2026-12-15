@@ -44,14 +44,15 @@ include _mk/install.mk
 include _mk/fonts.mk
 include _mk/clipboard.mk
 include _mk/memory.mk
+include _mk/temp-storage.mk
 include _mk/logid.mk
 
-.PHONY: all clean test test-docker-setup test-memory-tuning test-memory-tuning-integration install setup install-system setup-system init setup-docker-cli-plugins setup-docker-config setup-docker-service
+.PHONY: all clean test test-docker-setup test-memory-tuning test-memory-tuning-integration temp-status temp-doctor temp-preflight temp-test install setup install-system setup-system init setup-docker-cli-plugins setup-docker-config setup-docker-service
 
 all: install setup ## インストールとセットアップを全て実行します
 clean: ## 一時ファイルやビルド成果物を削除します
 	@$(MAKE) logid-clean
-test: test-docker-setup test-memory-tuning test-memory-tuning-integration ## 設定のテストを実行します
+test: test-docker-setup test-memory-tuning test-memory-tuning-integration temp-test ## 設定のテストを実行します
 
 test-docker-setup: ## Dockerセットアップの回帰テストを実行します
 	@bash _tests/docker-setup-test.sh
